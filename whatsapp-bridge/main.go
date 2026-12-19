@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -280,11 +281,18 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			// A real MIME type lets the recipient's phone preview the file (PDFs show as PDFs).
+			mimeType = mime.TypeByExtension("." + fileExt)
+			if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
 		}
 
-		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, mediaType)
+		// Upload media to WhatsApp servers. Without a deadline a stalled upload blocks this
+		// request forever, so the caller never learns it failed.
+		uploadCtx, cancelUpload := context.WithTimeout(context.Background(), 150*time.Second)
+		resp, err := client.Upload(uploadCtx, mediaData, mediaType)
+		cancelUpload()
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
@@ -363,7 +371,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	sendCtx, cancelSend := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancelSend()
+	_, err = client.SendMessage(sendCtx, recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)

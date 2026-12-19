@@ -3,6 +3,8 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
+import shutil
+import tempfile
 import requests
 import json
 import audio
@@ -10,6 +12,41 @@ import audio
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'whatsapp.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+
+# The bridge runs as a background launchd agent. macOS privacy protection (TCC) blocks it
+# from opening files in ~/Downloads, ~/Desktop, ~/Documents and iCloud Drive: open() just
+# waits for a permission prompt nobody sees, so the send hangs forever. This process runs
+# under the agent's host, which can read those folders, so outgoing files are copied here
+# first and the bridge only ever reads from this folder.
+OUTGOING_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'outgoing')
+
+# Seconds to wait for the bridge. Text is quick; media includes upload time.
+TEXT_SEND_TIMEOUT = 30
+MEDIA_SEND_TIMEOUT = 180
+
+
+def _post_media(recipient: str, media_path: str) -> Tuple[bool, str]:
+    """Stage media_path where the bridge can read it, ask the bridge to send it, then clean up."""
+    os.makedirs(OUTGOING_DIR, exist_ok=True)
+    stage_dir = tempfile.mkdtemp(dir=OUTGOING_DIR)
+    try:
+        # Keep the original file name: the bridge uses it as the document title.
+        staged = os.path.join(stage_dir, os.path.basename(media_path))
+        shutil.copyfile(media_path, staged)
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/send",
+            json={"recipient": recipient, "media_path": os.path.abspath(staged)},
+            timeout=MEDIA_SEND_TIMEOUT,
+        )
+        if response.status_code == 200:
+            result = response.json()
+            return result.get("success", False), result.get("message", "Unknown response")
+        return False, f"Error: HTTP {response.status_code} - {response.text}"
+    except requests.Timeout:
+        return False, (f"The bridge did not finish sending within {MEDIA_SEND_TIMEOUT}s. "
+                       "Check the recipient's chat before retrying: it may still arrive.")
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 @dataclass
 class Message:
@@ -651,15 +688,15 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
-        
+        response = requests.post(url, json=payload, timeout=TEXT_SEND_TIMEOUT)
+
         # Check if the request was successful
         if response.status_code == 200:
             result = response.json()
             return result.get("success", False), result.get("message", "Unknown response")
         else:
             return False, f"Error: HTTP {response.status_code} - {response.text}"
-            
+
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:
@@ -672,28 +709,15 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         # Validate input
         if not recipient:
             return False, "Recipient must be provided"
-        
+
         if not media_path:
             return False, "Media path must be provided"
-        
+
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-        
-        response = requests.post(url, json=payload)
-        
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-            
+
+        return _post_media(recipient, media_path)
+
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:
@@ -718,22 +742,9 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
                 media_path = audio.convert_to_opus_ogg_temp(media_path)
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
-        
-        url = f"{WHATSAPP_API_BASE_URL}/send"
-        payload = {
-            "recipient": recipient,
-            "media_path": media_path
-        }
-        
-        response = requests.post(url, json=payload)
-        
-        # Check if the request was successful
-        if response.status_code == 200:
-            result = response.json()
-            return result.get("success", False), result.get("message", "Unknown response")
-        else:
-            return False, f"Error: HTTP {response.status_code} - {response.text}"
-            
+
+        return _post_media(recipient, media_path)
+
     except requests.RequestException as e:
         return False, f"Request error: {str(e)}"
     except json.JSONDecodeError:
